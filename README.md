@@ -88,9 +88,17 @@ Maintainer distribution steps (creating releases, updating the player) are in **
 
 - **Stuck on "Install Player" / download fails** — make sure the Deck is online; the engine downloads from GitHub Releases.
 - **Signed in but library/browse is empty** — the engine likely started before the network was up. It reconnects automatically once you're online (a "Reconnecting…" banner shows); reopen the QAM after a few seconds.
+- **The player crashes or never starts (other hardware, e.g. a Steam Machine or desktop PC)** — the plugin retries once in software-rendering mode if the player dies right after launch. If it still fails, it writes `/home/deck/homebrew/data/apple-music-plugin/launch-diagnostics.txt` (display, GPU, session, the player's log tail, the crash record; tokens are redacted). Please attach that file when you open an issue.
 - **Sign-in says "Check the account information"** — wrong Apple ID or password; try again.
 - **Only previews / no full playback** — an active Apple Music subscription is required.
 - **Music much louder than the game** — that's normal loudness mastering; use the **Music level** slider in Settings (or the volume slider).
+
+---
+
+## Credits
+
+- **L1 / R1 tab switching** — the bumper navigation (previous / current / next tab bar, footer hints, and the way focus is kept on the panel) follows the design of [Legion Go 2 Companion](https://github.com/Rayekkk/LegionGo2Companion) by **Rayekkk** (BSD-3-Clause). The code here is our own implementation of that pattern; thanks for the idea.
+- Tab icons are [Material Design icons](https://fonts.google.com/icons) (Apache 2.0).
 
 ---
 

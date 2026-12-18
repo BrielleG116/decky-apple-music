@@ -10,6 +10,8 @@ import {
   ConfirmModal,
   Focusable,
   SidebarNavigation,
+  GamepadButton,
+  GamepadEvent,
 } from "@decky/ui";
 import { callable, toaster } from "@decky/api";
 import React, { useEffect, useState, useRef, useCallback } from "react";
@@ -1409,7 +1411,7 @@ const Content = () => {
   const [errorMsg, setErrorMsg] = useState("");
   const [mk, setMk] = useState<any>(() => (window as any).GlobalMusicKit || mkInstance || null);
   const [player, setPlayer] = useState<PlayerState>(() => lastPlayerState ?? {isPlaying:false,track:null,position:0,volume:1,shuffle:false,repeat:"none"});
-  const [tab, setTab] = useState<"player"|"library"|"recent">("player");
+  const [tab, setTab] = useState<"player"|"library"|"recent"|"settings">("player");
   const [libNav, setLibNav] = useState<LibNavTarget | null>(null);
   const [navLoading, setNavLoading] = useState<"album"|"artist"|null>(null);
   const [trackToasts, setTrackToasts] = useState(true);
@@ -1456,10 +1458,31 @@ const Content = () => {
 
   const [showSettings, setShowSettings] = useState(false);
 
+  // Switching tabs unmounts whatever control held the cursor, so Steam loses it and the next L1/R1 press does its
+  // own "move into the content" instead of reaching our handler (two presses per tab). After a bumper switch, put
+  // the cursor on the new tab's first control (container.focus() does nothing; a leaf Focusable takes it).
+  const panelRef = useRef<HTMLDivElement>(null);
+  const refocusRef = useRef(false);
+  useEffect(() => {
+    if (!refocusRef.current) return;
+    refocusRef.current = false;
+    let tries = 0;
+    let t: any;
+    const attempt = () => {
+      const root = panelRef.current;
+      const leaf = root && Array.from(root.querySelectorAll<HTMLElement>(".Focusable"))
+        .find(e => !e.querySelector(".Focusable") && e.offsetParent !== null);
+      if (leaf) { leaf.focus(); return; }
+      if (++tries < 10) t = setTimeout(attempt, 60);
+    };
+    t = setTimeout(attempt, 30);
+    return () => clearTimeout(t);
+  }, [tab]);
+
   // While the duck settings are open, poll the streams the ducker detects so the
   // per-stream toggles reflect the current game's audio streams.
   useEffect(() => {
-    if (!showSettings || !duckEnabled) return;
+    if ((!showSettings && tab !== "settings") || !duckEnabled) return;
     let alive = true;
     const poll = async () => {
       try {
@@ -1473,7 +1496,7 @@ const Content = () => {
     poll();
     const iv = setInterval(poll, 2500);
     return () => { alive = false; clearInterval(iv); };
-  }, [showSettings, duckEnabled]);
+  }, [showSettings, tab, duckEnabled]);
   const [tokenInput] = useState("");
   const [sfInput, setSfInput] = useState(DEFAULT_STOREFRONT);
   const [mutInput, setMutInput] = useState("");
@@ -1503,21 +1526,8 @@ const Content = () => {
       if ((e as any).button === 2 || e.key === 'x' || e.key === 'X') {
         mprisPlayPause().catch(() => {});
       }
-      
-      // L1 (4) and R1 (5) for tab switching
-      const tabs: ("player" | "library" | "recent")[] = ["player", "library", "recent"];
-      if ((e as any).button === 4) { // L1
-        setTab(prev => {
-          const idx = tabs.indexOf(prev);
-          return tabs[(idx - 1 + tabs.length) % tabs.length];
-        });
-      }
-      if ((e as any).button === 5) { // R1
-        setTab(prev => {
-          const idx = tabs.indexOf(prev);
-          return tabs[(idx + 1) % tabs.length];
-        });
-      }
+      // L1/R1 tab switching lives on the panel's Focusable (onButtonDown) below —
+      // Steam's controller input never reaches a window keydown listener.
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
@@ -1738,12 +1748,14 @@ const Content = () => {
     } catch {}
     setStatus("ready");
     setShowSettings(false);
+    setTab("player");
     toaster.toast({ title: "Apple Music", body: "Signed in! 🎵", duration: 3000 });
   };
 
   const isSignedIn = status === "ready" || !!mutInput;
-  if (showSettings) return (
-    <PanelSection title="Settings">
+  // The settings content: a tab once signed in and ready, a full-screen view before that.
+  const settingsView = (
+    <PanelSection title={showSettings ? "Settings" : undefined}>
       <PanelSectionRow>
         {!isSignedIn ? (
           <>
@@ -1905,14 +1917,18 @@ const Content = () => {
              setMutInput("");
              setStatus("auth");
              setShowSettings(false);
+             setTab("player");
              toaster.toast({ title: "Apple Music", body: "Signed out of Apple Music.", duration: 2500 });
           }} />
         )}
-        <div style={{marginTop:12}} />
-        <RedActionButton label="Back" onActivate={()=>setShowSettings(false)} />
+        {showSettings && <>
+          <div style={{marginTop:12}} />
+          <RedActionButton label="Back" onActivate={()=>setShowSettings(false)} />
+        </>}
       </PanelSectionRow>
     </PanelSection>
   );
+  if (showSettings) return settingsView;
 
   if (status === "loading") return (
     <PanelSection>
@@ -2045,15 +2061,46 @@ const Content = () => {
   };
 
   const { track } = player;
+  // L1 / R1 step through the tabs (wrapping), from anywhere inside the panel.
+  // The pattern (a Focusable with onButtonDown + actionDescriptionMap, and the previous/current/next pill bar below)
+  // follows Legion Go 2 Companion by Rayekkk (BSD-3-Clause), https://github.com/Rayekkk/LegionGo2Companion —
+  // this is our own implementation of that design, not copied code.
+  const TABS = [{key:"player",label:"Now Playing"},{key:"library",label:"Library"},{key:"recent",label:"Recent"},{key:"settings",label:"Settings"}] as const;
+  const tabIdx = TABS.findIndex(t => t.key === tab);
+  const tabAt = (step: number) => TABS[(tabIdx + step + TABS.length) % TABS.length];
+  const onBumper = (evt: GamepadEvent) => {
+    const { button, is_repeat } = evt.detail as any;
+    const step = button === GamepadButton.BUMPER_LEFT ? -1 : button === GamepadButton.BUMPER_RIGHT ? 1 : 0;
+    if (!step || evt.defaultPrevented) return;
+    evt.preventDefault();
+    evt.stopPropagation();
+    if (!is_repeat) { refocusRef.current = true; setTab(tabAt(step).key); }
+  };
+  const bumperHint: React.CSSProperties = {flex:"none",alignSelf:"center",fontSize:9,fontWeight:700,color:"#ffffff66",border:"1px solid #ffffff33",borderRadius:4,padding:"1px 4px",margin:"0 2px"};
   return (
-    <div style={{paddingBottom:8}}>
-      <Focusable flow-children="horizontal" style={{display:"flex",borderBottom:"1px solid rgba(255,255,255,0.1)",marginBottom:12, padding: "0 8px"}}>
-        {([{key:"player",label:"Now Playing"},{key:"library",label:"Library"},{key:"recent",label:"Recent"}] as const).map(t=>(
-          <FocusHighlight key={t.key} onActivate={()=>setTab(t.key as any)} style={{flex:1,background:"none",border:"none",borderBottom:tab===t.key?"2px solid #fa2d48":"2px solid transparent",color:tab===t.key?"#fff":"#ffffff55",padding:"8px 0",cursor:"pointer",fontSize:12,fontWeight:tab===t.key?700:400, textAlign: "center", borderRadius: 4}}>
-            {t.label}
-          </FocusHighlight>
-        ))}
-      </Focusable>
+    <Focusable ref={panelRef} style={{paddingBottom:8}} onButtonDown={onBumper}
+      actionDescriptionMap={{[GamepadButton.BUMPER_LEFT]: tabAt(-1).label, [GamepadButton.BUMPER_RIGHT]: tabAt(1).label}}>
+      {/* Previous / current / next, like Legion Go 2 Companion: only the current tab shows its name, so nothing fights for width. */}
+      <div style={{display:"flex",alignItems:"center",gap:4,padding:"4px 6px 8px",marginBottom:6,boxSizing:"border-box"}}>
+        <span aria-hidden="true" style={bumperHint}>L1</span>
+        <div style={{flex:1,minWidth:0,display:"flex",alignItems:"center",gap:4}}>
+          {[-1,0,1].map(step=>{
+            const t = tabAt(step);
+            const cur = step===0;
+            return (
+              <div key={t.key} role={cur?undefined:"button"} aria-label={cur?undefined:t.label} onClick={cur?undefined:()=>setTab(t.key)}
+                style={{height:31,display:"flex",alignItems:"center",justifyContent:"center",gap:6,overflow:"hidden",borderRadius:16,
+                  flex:cur?1:"none",width:cur?undefined:31,minWidth:0,
+                  background:cur?"rgba(255,255,255,0.14)":"rgba(255,255,255,0.07)",color:cur?"#fff":"#ffffff88",
+                  fontSize:13,fontWeight:600,cursor:cur?"default":"pointer"}}>
+                <span style={{display:"flex",fontSize:16,color:cur?"#fa2d48":"inherit",flex:"none"}}>{TAB_ICONS[t.key]}</span>
+                {cur && <span style={{overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{t.label}</span>}
+              </div>
+            );
+          })}
+        </div>
+        <span aria-hidden="true" style={bumperHint}>R1</span>
+      </div>
 
       {reconnecting && (
         <div style={{margin:"0 16px 10px",padding:"8px 10px",borderRadius:8,background:"rgba(250,45,72,0.15)",border:"1px solid rgba(250,45,72,0.4)",color:"#ffd0d6",fontSize:11,lineHeight:1.4,textAlign:"center"}}>
@@ -2138,12 +2185,20 @@ const Content = () => {
       )}
       {tab==="library"&&mk&&<LibraryPanel mk={mk} onPlay={()=>setTab("player")} nav={libNav} onNavConsumed={()=>setLibNav(null)} />}
       {tab==="recent"&&mk&&<RecentlyPlayedPanel mk={mk} onPlay={()=>setTab("player")} />}
-        <div style={{display:"flex", justifyContent:"center", width:"100%", marginTop:16, marginBottom: 8}}>
-          <FocusHighlight onActivate={()=>setShowSettings(true)} style={{textAlign:"center",fontSize:11,color:"#ffffff33",cursor:"pointer", padding: "4px 12px", borderRadius: 20, width: "fit-content", border: "1px solid rgba(255,255,255,0.05)"}}>⚙ Settings</FocusHighlight>
-        </div>
+      {tab==="settings"&&settingsView}
       </div>
-    </div>
+    </Focusable>
   );
+};
+
+const TabSvg = ({ d }: { d: string }) => (
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" height="1em" width="1em" fill="currentColor"><path d={d}/></svg>
+);
+const TAB_ICONS: Record<"player"|"library"|"recent"|"settings", React.ReactNode> = {
+  player: <TabSvg d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z" />,
+  library: <TabSvg d="M20 2H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-2 5h-3v5.5c0 1.38-1.12 2.5-2.5 2.5S10 13.88 10 12.5s1.12-2.5 2.5-2.5c.57 0 1.08.19 1.5.51V5h4v2zM4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6z" />,
+  recent: <TabSvg d="M13 3a9 9 0 0 0-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42A8.954 8.954 0 0 0 13 21a9 9 0 0 0 0-18zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z" />,
+  settings: <TabSvg d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z" />,
 };
 
 const Icon = () => (

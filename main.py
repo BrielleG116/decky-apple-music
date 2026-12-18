@@ -2111,6 +2111,208 @@ class Plugin:
         except Exception:
             pass
 
+    # ------------------------------------------------------------------
+    # In-app update: GitHub's latest release -> verified zip on disk ->
+    # Decky's own installer (which asks the user to confirm). Our plugin folder
+    # is root-owned, so the plugin cannot replace itself; Decky does the install.
+    # The design (download + verify, then hand the file to Decky's "update"
+    # install) follows Legion Go 2 Companion by Rayekkk (BSD-3-Clause); this is
+    # our own, much smaller implementation.
+    # ------------------------------------------------------------------
+    UPDATE_REPO = "BrielleG116/decky-apple-music"
+    UPDATE_ASSET = "apple-music-plugin.zip"
+    UPDATE_PLUGIN_NAME = "Apple Music"
+    UPDATE_FOLDER = "apple-music-plugin"
+    UPDATE_MAX_ZIP = 16 * 1024 * 1024
+    UPDATE_MAX_EXPANDED = 40 * 1024 * 1024
+    UPDATE_HOSTS = ("github.com", "api.github.com", "objects.githubusercontent.com",
+                    "release-assets.githubusercontent.com")
+    _update_cache = None  # (monotonic time, result)
+
+    def _plugin_version(self):
+        try:
+            here = os.path.dirname(os.path.abspath(__file__))
+            with open(os.path.join(here, "package.json")) as f:
+                return str(json.load(f).get("version") or "0.0.0")
+        except Exception:
+            return "0.0.0"
+
+    @staticmethod
+    def _ver_tuple(v):
+        m = re.fullmatch(r"v?(\d{1,6})\.(\d{1,6})\.(\d{1,6})", str(v).strip())
+        return tuple(int(x) for x in m.groups()) if m else None
+
+    def _strict_ssl_context(self):
+        """Verified TLS only. Unlike the player download (pinned by a hash baked into
+        the plugin), the update's hash comes from GitHub's API response, so an
+        unverified connection would let anyone on the network supply both."""
+        import ssl
+        ctx = ssl.create_default_context()
+        try:
+            has_ca = ctx.cert_store_stats().get("x509_ca", 0) > 0
+        except Exception:
+            has_ca = False
+        if not has_ca:
+            for ca in ("/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem",
+                       "/etc/pki/tls/certs/ca-bundle.crt"):
+                if os.path.exists(ca):
+                    try:
+                        ctx.load_verify_locations(ca)
+                        has_ca = True
+                        break
+                    except Exception:
+                        pass
+        if not has_ca:
+            raise RuntimeError("No certificate store is available to verify GitHub.")
+        return ctx
+
+    def _update_get(self, url, max_bytes, accept, timeout=30):
+        import urllib.request
+        req = urllib.request.Request(url, headers={"User-Agent": "DeckyAM-updater", "Accept": accept})
+        with urllib.request.urlopen(req, timeout=timeout, context=self._strict_ssl_context()) as r:
+            host = (urlparse(r.geturl()).hostname or "").lower()
+            if host not in self.UPDATE_HOSTS:
+                raise RuntimeError("The download was redirected somewhere unexpected.")
+            data = r.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise RuntimeError("The download was larger than expected.")
+        return data
+
+    def _update_error(self, e):
+        import urllib.error
+        if isinstance(e, urllib.error.HTTPError):
+            if e.code in (403, 429):
+                return "GitHub is limiting requests right now. Try again in a while."
+            if e.code == 404:
+                return "No published release was found."
+            return f"GitHub answered with an error ({e.code})."
+        if isinstance(e, (urllib.error.URLError, OSError)):
+            return "Couldn't reach GitHub. Check your connection."
+        return str(e) or "The update check failed."
+
+    def _check_update_blocking(self):
+        data = json.loads(self._update_get(
+            f"https://api.github.com/repos/{self.UPDATE_REPO}/releases/latest",
+            1 << 20, "application/vnd.github+json").decode("utf-8", "replace"))
+        tag = str(data.get("tag_name", ""))
+        latest = self._ver_tuple(tag)
+        if data.get("draft") or data.get("prerelease") or not latest:
+            raise RuntimeError("The latest release isn't a stable version.")
+        assets = [a for a in (data.get("assets") or []) if a.get("name") == self.UPDATE_ASSET]
+        if len(assets) != 1:
+            raise RuntimeError("The latest release has no plugin file to install.")
+        a = assets[0]
+        digest = str(a.get("digest") or "")
+        size = int(a.get("size") or 0)
+        url = f"https://github.com/{self.UPDATE_REPO}/releases/download/{tag}/{self.UPDATE_ASSET}"
+        if (a.get("state") != "uploaded" or not (0 < size <= self.UPDATE_MAX_ZIP)
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+                or a.get("browser_download_url") != url):
+            raise RuntimeError("The release's file didn't pass the safety checks.")
+        current = self._plugin_version()
+        cur = self._ver_tuple(current)
+        import time as _time
+        return {
+            "ok": True, "current": current, "latest": tag.lstrip("v"),
+            "update_available": bool(cur and latest > cur),
+            "url": url, "sha256": digest[7:], "size": size,
+            "notes": str(data.get("body") or "")[:1200],
+            "checked_at": int(_time.time()),
+        }
+
+    async def plugin_version(self):
+        return {"version": self._plugin_version()}
+
+    async def check_update(self, force=False):
+        """Ask GitHub for the latest stable release and compare it with the installed version."""
+        import time as _time
+        c = Plugin._update_cache
+        if c and not force and _time.monotonic() - c[0] < 300:
+            return c[1]
+        try:
+            res = await asyncio.to_thread(self._check_update_blocking)
+            Plugin._update_cache = (_time.monotonic(), res)
+            return res
+        except Exception as e:
+            decky.logger.warning(f"[DeckyAM] update check failed: {e}")
+            return {"ok": False, "current": self._plugin_version(), "error": self._update_error(e)}
+
+    def _validate_update_zip(self, data, version):
+        import zipfile, io
+        folder = self.UPDATE_FOLDER
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            infos = z.infolist()
+            if not infos or len(infos) > 200:
+                raise RuntimeError("The update file has an unexpected layout.")
+            total = 0
+            for i in infos:
+                n = i.filename
+                parts = n.rstrip("/").split("/")
+                if (n.startswith("/") or "\\" in n or ":" in n or any(p in ("", "..", ".") for p in parts)
+                        or parts[0] != folder):
+                    raise RuntimeError("The update file contains unexpected paths.")
+                if i.flag_bits & 1 or ((i.external_attr >> 16) & 0o170000) == 0o120000:
+                    raise RuntimeError("The update file contains unsupported entries.")
+                total += i.file_size
+            if total > self.UPDATE_MAX_EXPANDED:
+                raise RuntimeError("The update file expands to more than expected.")
+            if z.testzip() is not None:
+                raise RuntimeError("The update file is damaged.")
+            names = {i.filename for i in infos}
+            for req in ("plugin.json", "package.json", "main.py", "dist/index.js"):
+                if f"{folder}/{req}" not in names:
+                    raise RuntimeError(f"The update file is missing {req}.")
+            pj = json.loads(z.read(f"{folder}/plugin.json"))
+            pk = json.loads(z.read(f"{folder}/package.json"))
+            if pj.get("name") != self.UPDATE_PLUGIN_NAME:
+                raise RuntimeError("The update file is for a different plugin.")
+            if pj.get("flags"):
+                raise RuntimeError("The update asks for extra permissions, so it was refused.")
+            if str(pk.get("version")) != version:
+                raise RuntimeError("The update file's version doesn't match its release.")
+
+    def _download_update_blocking(self, version):
+        import hashlib
+        info = self._check_update_blocking()
+        if not info["update_available"]:
+            return {"ok": False, "error": "You already have the latest version."}
+        if version and str(version).lstrip("v") != info["latest"]:
+            return {"ok": False, "error": "A different version was published. Check for updates again."}
+        data = self._update_get(info["url"], self.UPDATE_MAX_ZIP, "application/octet-stream", timeout=120)
+        if len(data) != info["size"] or hashlib.sha256(data).hexdigest() != info["sha256"]:
+            raise RuntimeError("The download didn't match GitHub's checksum, so it was discarded.")
+        self._validate_update_zip(data, info["latest"])
+        base = getattr(self.chrome, "player_dir", None) or os.path.dirname(os.path.abspath(__file__))
+        out_dir = os.path.join(base, "updates")
+        os.makedirs(out_dir, exist_ok=True)
+        for old in os.listdir(out_dir):
+            if old.endswith(".zip") or old.endswith(".part"):
+                try:
+                    os.remove(os.path.join(out_dir, old))
+                except Exception:
+                    pass
+        dest = os.path.join(out_dir, f"apple-music-plugin-{info['latest']}.zip")
+        tmp = dest + ".part"
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o644)  # Decky installs as root and only needs to read it
+        os.replace(tmp, dest)
+        return {"ok": True, "path": dest, "version": info["latest"], "sha256": info["sha256"],
+                "plugin": self.UPDATE_PLUGIN_NAME}
+
+    async def download_update(self, version=None):
+        """Download and verify the update; the frontend then hands the file to Decky's installer."""
+        try:
+            res = await asyncio.to_thread(self._download_update_blocking, version)
+            if res.get("ok"):
+                decky.logger.info(f"[DeckyAM] update {res.get('version')} downloaded and verified")
+            return res
+        except Exception as e:
+            decky.logger.warning(f"[DeckyAM] update download failed: {e}")
+            return {"ok": False, "error": self._update_error(e)}
+
     async def _main(self):
         decky.logger.info("[DeckyAM] Plugin loaded (Widevine player mode)")
         # Warm up the player daemon in the background so plugin load isn't

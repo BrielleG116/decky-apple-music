@@ -56,6 +56,16 @@ URL becomes the "Install from ZIP" link you give testers:
 - Stable install link that always serves the newest zip:
   `https://github.com/BrielleG116/decky-apple-music/releases/latest/download/apple-music-plugin.zip`
 
+## What the in-app updater expects of a release
+
+The Settings → Updates button reads `releases/latest` and only offers a release that:
+- is a **published stable** release (not a draft or pre-release), tagged `v<version>` with `<version>` = `X.Y.Z`;
+- is the one GitHub marks **Latest** — so `v1.0.0` (the player-tarball release) must never be set as Latest;
+- has **exactly one** asset named `apple-music-plugin.zip` (what `./package-plugin.sh` builds), in state "uploaded", ≤ 16 MiB, with a GitHub-computed sha256 digest;
+- contains a zip whose only top-level folder is `apple-music-plugin/`, with `plugin.json` (name `Apple Music`, `flags` empty — it will refuse a plugin asking for root), `package.json` (version = the tag), `main.py` and `dist/index.js`.
+
+It downloads that zip, checks size + sha256 + the layout above, then asks Decky to install it as an update (Decky shows its own confirmation). Users on a version older than the first one containing the updater have to reinstall the zip once.
+
 ## Tester instructions
 
 1. Install **Decky Loader** (if not already).

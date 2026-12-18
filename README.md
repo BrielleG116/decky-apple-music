@@ -40,6 +40,14 @@ A [Decky Loader](https://decky.xyz) plugin that plays **full-length Apple Music*
 
 The plugin itself is tiny; the large playback engine is downloaded on first run rather than bundled.
 
+### Updating
+
+Open the **Settings** tab → **Updates**. It shows your version and, when a newer release exists, an **Update to vX.Y.Z** button (a small red dot also appears on the Settings tab). Tapping it downloads the release from GitHub, checks it against GitHub's published SHA-256, and then hands it to Decky, which asks you to confirm the install. Nothing is installed without that confirmation.
+
+- **Check for updates automatically** (on by default) asks `api.github.com` for the latest release when you open the plugin, at most every few hours. Nothing else is sent. Turn it off to check only when you press **Check for updates**.
+- Only stable releases from this repository are offered, and the downloaded file is refused if its checksum, layout, plugin name or version don't match the release.
+- This needs a version that already contains the updater. If you're on an older one, install the latest zip once (step 3 above) and updates are in-app from then on.
+
 ---
 
 ## How it works
@@ -98,6 +106,7 @@ Maintainer distribution steps (creating releases, updating the player) are in **
 ## Credits
 
 - **L1 / R1 tab switching** — the bumper navigation (previous / current / next tab bar, footer hints, and the way focus is kept on the panel) follows the design of [Legion Go 2 Companion](https://github.com/Rayekkk/LegionGo2Companion) by **Rayekkk** (BSD-3-Clause). The code here is our own implementation of that pattern; thanks for the idea.
+- **In-app updates** — the download-and-verify, then hand-off to Decky's own "update" installer, flow follows the one in Legion Go 2 Companion (same author, same license). Ours is a much smaller implementation written for this plugin.
 - Tab icons are [Material Design icons](https://fonts.google.com/icons) (Apache 2.0).
 
 ---

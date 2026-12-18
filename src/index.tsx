@@ -28,6 +28,20 @@ const setShuffleBackend = callable<[boolean], { success: boolean }>("set_shuffle
 const setRepeatBackend = callable<[number], { success: boolean }>("set_repeat");
 const setDuck = callable<[{ enabled?: boolean; depth?: number; release?: number; attack?: number; sensitivity?: number; speechOnly?: boolean; mutedStreams?: string[] }], { success: boolean; enabled?: boolean }>("set_duck");
 const listDuckStreams = callable<[], { streams: { key: string; name: string; app?: string; media?: string; channels?: number; layout?: string }[]; muted: string[] }>("list_duck_streams");
+type UpdateInfo = { ok: boolean; current?: string; latest?: string; update_available?: boolean; notes?: string; error?: string };
+const getPluginVersion = callable<[], { version: string }>("plugin_version");
+const checkUpdate = callable<[boolean], UpdateInfo>("check_update");
+const downloadUpdate = callable<[string], { ok: boolean; path?: string; version?: string; sha256?: string; plugin?: string; error?: string }>("download_update");
+// The last check is remembered for a few hours so opening the panel doesn't ask GitHub every time.
+const UPD_KEY = "deckyam-update-info";
+const loadCachedUpdate = (installed: string): UpdateInfo | null => {
+  try {
+    const c = JSON.parse(window.localStorage.getItem(UPD_KEY) || "null");
+    if (c && c.info?.ok && c.info.current === installed && Date.now() - c.t < 6 * 3600 * 1000) return c.info;
+  } catch {}
+  return null;
+};
+const saveCachedUpdate = (info: UpdateInfo) => { try { window.localStorage.setItem(UPD_KEY, JSON.stringify({ t: Date.now(), info })); } catch {} };
 const setAutoplay = callable<[boolean], { success: boolean; enabled?: boolean }>("set_autoplay");
 const setMusicTrim = callable<[{ db: number; volume?: number }], { success: boolean; db?: number }>("set_music_trim");
 const playerInstalled = callable<[], { installed: boolean; version: string; latest: string }>("player_installed");
@@ -1461,6 +1475,30 @@ const Content = () => {
   // Switching tabs unmounts whatever control held the cursor, so Steam loses it and the next L1/R1 press does its
   // own "move into the content" instead of reaching our handler (two presses per tab). After a bumper switch, put
   // the cursor on the new tab's first control (container.focus() does nothing; a leaf Focusable takes it).
+  // In-app update state (see the Updates section in Settings).
+  const [version, setVersion] = useState("");
+  const [updInfo, setUpdInfo] = useState<UpdateInfo | null>(null);
+  const [updBusy, setUpdBusy] = useState<"" | "check" | "download">("");
+  const [updMsg, setUpdMsg] = useState("");
+  const [updAuto, setUpdAuto] = useState(() => { try { return window.localStorage.getItem("deckyam-update-auto") !== "0"; } catch { return true; } });
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      let cur = "";
+      try { cur = (await getPluginVersion())?.version || ""; } catch {}
+      if (!alive) return;
+      setVersion(cur);
+      if (!updAuto) return;
+      const cached = loadCachedUpdate(cur);
+      if (cached) { setUpdInfo(cached); return; }
+      try {
+        const r = await checkUpdate(false);
+        if (alive && r?.ok) { setUpdInfo(r); saveCachedUpdate(r); }
+      } catch {}
+    })();
+    return () => { alive = false; };
+  }, []);
+
   const panelRef = useRef<HTMLDivElement>(null);
   const refocusRef = useRef(false);
   useEffect(() => {
@@ -1753,6 +1791,37 @@ const Content = () => {
   };
 
   const isSignedIn = status === "ready" || !!mutInput;
+  const doCheckUpdate = async () => {
+    setUpdBusy("check"); setUpdMsg("");
+    try {
+      const r = await checkUpdate(true);
+      if (r?.ok) { setUpdInfo(r); saveCachedUpdate(r); setUpdMsg(r.update_available ? "" : "You're up to date."); }
+      else setUpdMsg(r?.error || "The update check failed.");
+    } catch { setUpdMsg("The update check failed."); }
+    setUpdBusy("");
+  };
+  // Download + verify here, then hand the file to Decky's installer, which asks you to confirm.
+  // (Same flow as Legion Go 2 Companion by Rayekkk; 2 = Decky's "update" install type.)
+  const doInstallUpdate = async () => {
+    if (!updInfo?.latest) return;
+    setUpdBusy("download"); setUpdMsg("Downloading…");
+    let saved: string | undefined;
+    try {
+      const d = await downloadUpdate(updInfo.latest);
+      if (!d?.ok || !d.path) { setUpdMsg(d?.error || "The download failed."); setUpdBusy(""); return; }
+      saved = d.path;
+      const be = (window as any).DeckyBackend;
+      if (!be?.call) throw new Error("no installer");
+      await be.call("utilities/install_plugin", `file://${d.path}`, d.plugin, d.version, d.sha256, 2);
+      setUpdMsg("Confirm the update in Decky's prompt.");
+    } catch {
+      setUpdMsg(saved
+        ? `Downloaded, but Decky's installer couldn't be opened. Install ${saved} from Decky → Developer → Install Plugin from ZIP.`
+        : "The download failed.");
+    }
+    setUpdBusy("");
+  };
+
   // The settings content: a tab once signed in and ready, a full-screen view before that.
   const settingsView = (
     <PanelSection title={showSettings ? "Settings" : undefined}>
@@ -1909,6 +1978,31 @@ const Content = () => {
             </div>
           )}
         </div>
+        <div style={{fontSize:13,color:"#fff",fontWeight:700,margin:"14px 0 6px"}}>Updates</div>
+        <div style={{fontSize:12,color:"#ffffff99",marginBottom:8,lineHeight:1.4}}>
+          Version {version || "…"}
+          {updInfo?.update_available && <> · <span style={{color:"#fa2d48",fontWeight:700}}>v{updInfo.latest} available</span></>}
+        </div>
+        {updInfo?.update_available && updInfo.notes && (
+          <div style={{fontSize:10,color:"#ffffff77",whiteSpace:"pre-wrap",maxHeight:72,overflow:"hidden",marginBottom:8}}>{updInfo.notes.slice(0, 280)}</div>
+        )}
+        {updMsg && <div style={{fontSize:11,color:"#ffffffaa",marginBottom:8,lineHeight:1.4,wordBreak:"break-word"}}>{updMsg}</div>}
+        <RedActionButton
+          label={updBusy === "download" ? "Downloading…" : updBusy === "check" ? "Checking…" : updInfo?.update_available ? `Update to v${updInfo.latest}` : "Check for updates"}
+          onActivate={() => { if (updBusy) return; if (updInfo?.update_available) doInstallUpdate(); else doCheckUpdate(); }} />
+        <FocusHighlight onActivate={() => {
+          const next = !updAuto;
+          setUpdAuto(next);
+          try { window.localStorage.setItem("deckyam-update-auto", next ? "1" : "0"); } catch {}
+        }} style={{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"8px",borderRadius:8,cursor:"pointer",marginBottom:8,border:"1px solid rgba(255,255,255,0.1)"}}>
+          <div>
+            <div style={{fontSize:13,color:"#fff"}}>Check for updates automatically</div>
+            <div style={{fontSize:10,color:"#ffffff66",marginTop:2}}>Asks GitHub for the latest version when you open the plugin; nothing else is sent</div>
+          </div>
+          <div style={{width:36,height:20,borderRadius:10,background:updAuto?"#fa2d48":"rgba(255,255,255,0.15)",position:"relative",transition:"background 0.2s",flex:"none"}}>
+            <div style={{width:16,height:16,borderRadius:"50%",background:"#fff",position:"absolute",top:2,left:updAuto?18:2,transition:"left 0.2s"}} />
+          </div>
+        </FocusHighlight>
         {isSignedIn && (
           <RedActionButton label="Sign out of Apple Music" onActivate={async () => {
              try { await amSignOut(); } catch {}
@@ -2092,7 +2186,8 @@ const Content = () => {
                 style={{height:31,display:"flex",alignItems:"center",justifyContent:"center",gap:6,overflow:"hidden",borderRadius:16,
                   flex:cur?1:"none",width:cur?undefined:31,minWidth:0,
                   background:cur?"rgba(255,255,255,0.14)":"rgba(255,255,255,0.07)",color:cur?"#fff":"#ffffff88",
-                  fontSize:13,fontWeight:600,cursor:cur?"default":"pointer"}}>
+                  fontSize:13,fontWeight:600,cursor:cur?"default":"pointer",position:"relative"}}>
+                {t.key==="settings" && !cur && updInfo?.update_available && <span style={{position:"absolute",top:5,right:5,width:7,height:7,borderRadius:"50%",background:"#fa2d48"}} />}
                 <span style={{display:"flex",fontSize:16,color:cur?"#fa2d48":"inherit",flex:"none"}}>{TAB_ICONS[t.key]}</span>
                 {cur && <span style={{overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{t.label}</span>}
               </div>

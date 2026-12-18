@@ -5,6 +5,8 @@ import json
 import asyncio
 import subprocess
 import base64
+import pwd
+import re
 from urllib.parse import urlparse
 
 # No developer token is shipped. The player harvests Apple's own web-player
@@ -62,16 +64,39 @@ class ChromeController:
         # etc.) that break child processes — copying os.environ and deleting a few
         # keys is not enough (the electron player then fails to launch and no log
         # is even created). A minimal explicit env matches a normal deck session.
+        # Everything below is identical to the original fixed values on a normal
+        # deck-user session (X :0, uid 1000). It only differs where those values
+        # would be wrong: another uid/user, or an X display that is not :0.
+        try:
+            pw = pwd.getpwuid(os.getuid())
+            user, home = pw.pw_name, pw.pw_dir
+        except Exception:
+            user, home = "deck", "/home/deck"
+        runtime = f"/run/user/{os.getuid()}"
+        if not os.path.isdir(runtime):
+            runtime = "/run/user/1000"
         return {
             "PATH": "/usr/local/sbin:/usr/local/bin:/usr/bin:/bin",
-            "HOME": "/home/deck",
-            "USER": "deck",
-            "LOGNAME": "deck",
-            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
-            "XDG_RUNTIME_DIR": "/run/user/1000",
-            "DISPLAY": ":0",
-            "XAUTHORITY": "/home/deck/.Xauthority",
+            "HOME": home,
+            "USER": user,
+            "LOGNAME": user,
+            "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus",
+            "XDG_RUNTIME_DIR": runtime,
+            "DISPLAY": self._detect_display(),
+            "XAUTHORITY": f"{home}/.Xauthority",
         }
+
+    @staticmethod
+    def _detect_display():
+        """':0' unless there is no X0 socket but another X display exists."""
+        try:
+            nums = sorted(int(n[1:]) for n in os.listdir("/tmp/.X11-unix")
+                          if n.startswith("X") and n[1:].isdigit())
+        except Exception:
+            nums = []
+        if not nums or 0 in nums:
+            return ":0"
+        return f":{nums[0]}"
 
     def _dbus_send(self, dest, path, iface_method, args=""):
         """Execute a dbus-send command and return stdout."""
@@ -173,7 +198,7 @@ class ChromeController:
         except Exception as e:
             decky.logger.error(f"[DeckyAM] Failed to write player config: {e}")
 
-    def _build_launch_cmd(self):
+    def _build_launch_cmd(self, extra_flags=""):
         """Build the detached launch command for the player daemon.
 
         --no-sandbox --no-zygote are mandatory on SteamOS: the Chromium zygote
@@ -193,7 +218,7 @@ class ChromeController:
         # Absolute setsid path so the launch doesn't depend on PATH resolution.
         return (
             f'/usr/bin/setsid "{self.player_bin}" --config="{self.player_config}" '
-            f'--no-sandbox --no-zygote '
+            f'--no-sandbox --no-zygote {extra_flags} '
             f'</dev/null >"{log_path}" 2>&1'
         )
 
@@ -213,6 +238,15 @@ class ChromeController:
                 return ws_url
             return await self._launch_and_wait()
 
+    def _player_running(self):
+        """True if a player process exists. If we can't tell, assume it does, which keeps the plain wait-it-out behaviour."""
+        try:
+            r = subprocess.run(["pgrep", "-f", "player/deckyam-player"], env=self.env,
+                               capture_output=True, timeout=3)
+            return r.returncode == 0
+        except Exception:
+            return True
+
     async def _launch_and_wait(self):
         decky.logger.info(f"[DeckyAM] Player not running, launching on port {self.port}...")
 
@@ -220,6 +254,28 @@ class ChromeController:
             decky.logger.error(f"[DeckyAM] Player binary missing at {self.player_bin}")
             return None
 
+        # Re-detect the session environment at launch time (the display may not
+        # have existed yet when the plugin loaded).
+        self.env = self._get_dbus_env()
+
+        # First the normal launch. Only if the player process DIED (crashed, as
+        # opposed to being slow) do we retry once with software rendering, which
+        # works around GPU/driver crashes on hardware we haven't tested.
+        for attempt, extra in enumerate(("", "--disable-gpu")):
+            if attempt:
+                decky.logger.warning("[DeckyAM] Player exited right after launch; retrying with --disable-gpu")
+            ws_url = await self._launch_once(extra)
+            if ws_url:
+                if attempt:
+                    decky.logger.info("[DeckyAM] Player is running in software-rendering fallback mode")
+                return ws_url
+            if self._player_running():
+                break  # alive but never became ready: slow start, don't pile a fallback on top
+        decky.logger.error("[DeckyAM] FAILURE: player did not become ready.")
+        self._write_launch_diagnostics()
+        return None
+
+    async def _launch_once(self, extra_flags=""):
         # Clear any stale/half-dead instance, then refresh config (tokens).
         try:
             subprocess.run("pkill -9 -f 'player/deckyam-player'", shell=True,
@@ -228,7 +284,7 @@ class ChromeController:
             pass
         self._write_player_config()
 
-        cmd = self._build_launch_cmd()
+        cmd = self._build_launch_cmd(extra_flags)
         try:
             decky.logger.info(f"[DeckyAM] Executing: {cmd}")
             subprocess.Popen(
@@ -249,11 +305,48 @@ class ChromeController:
                 # Give MusicKit a moment to configure/authorize on cold start.
                 await asyncio.sleep(2.5)
                 return ws_url
+            if i >= 4 and not self._player_running():
+                decky.logger.warning(f"[DeckyAM] Player process is gone after {i}s (crashed).")
+                return None
             if i % 3 == 0:
                 decky.logger.info(f"[DeckyAM] Waiting for player... (Attempt {i}/25)")
 
-        decky.logger.error("[DeckyAM] FAILURE: Timed out waiting for player CDP port.")
+        decky.logger.error("[DeckyAM] Timed out waiting for player CDP port.")
         return None
+
+    def _write_launch_diagnostics(self):
+        """Write launch-diagnostics.txt next to the player so a user can attach it to a bug report."""
+        try:
+            def sh(cmd, limit=3000):
+                try:
+                    r = subprocess.run(cmd, shell=True, env=self.env, capture_output=True,
+                                       text=True, timeout=6)
+                    return ((r.stdout or "") + (r.stderr or "")).strip()[-limit:]
+                except Exception as e:
+                    return f"(failed: {e})"
+            log_path = os.path.join(self.player_dir, "player-stdout.log")
+            parts = [
+                ("when", sh("date")),
+                ("system", sh("uname -srm; grep -E '^(PRETTY_NAME|VERSION_ID|BUILD_ID)=' /etc/os-release")),
+                ("environment used for the launch", "\n".join(f"{k}={v}" for k, v in self.env.items())),
+                ("X sockets", sh("ls /tmp/.X11-unix")),
+                ("sessions", sh("loginctl list-sessions --no-legend")),
+                ("gpu", sh("lspci 2>/dev/null | grep -iE 'vga|3d|display'")),
+                ("player binary", sh(f"ls -l '{self.player_bin}'")),
+                ("player processes", sh("pgrep -af deckyam-player")),
+                ("player-stdout.log (tail)", sh(f"tail -n 80 '{log_path}'", 6000)),
+                ("crash record", sh("coredumpctl info deckyam-player --no-pager 2>&1 | "
+                                    "grep -E 'Signal|Timestamp|Message|#0|#1 ' | head -8")),
+            ]
+            text = "\n\n".join(f"== {k} ==\n{v}" for k, v in parts)
+            # Never leave an Apple developer/user token in a file meant to be shared.
+            text = re.sub(r"eyJ[A-Za-z0-9_\-\.]{20,}", "<redacted-token>", text)
+            out = os.path.join(self.player_dir, "launch-diagnostics.txt")
+            with open(out, "w") as f:
+                f.write(text + "\n")
+            decky.logger.error(f"[DeckyAM] Wrote launch diagnostics to {out}")
+        except Exception as e:
+            decky.logger.warning(f"[DeckyAM] Could not write launch diagnostics: {e}")
 
     def _build_ws_frame(self, msg_bytes):
         """Build a masked WebSocket frame."""

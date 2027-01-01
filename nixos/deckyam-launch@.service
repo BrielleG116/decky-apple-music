@@ -1,0 +1,11 @@
+[Unit]
+Description=Decky Apple Music player launcher (runs as desktop user)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/deckyam-launchd.py
+Environment=PATH=%h/.nix-profile/bin:/run/current-system/sw/bin:/run/wrappers/bin:/usr/local/bin:/usr/bin:/bin
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+TimeoutStartSec=45

@@ -1,0 +1,10 @@
+[Unit]
+Description=Decky Apple Music player launch socket
+
+[Socket]
+ListenStream=/tmp/deckyam-launch.sock
+SocketMode=0666
+Accept=yes
+
+[Install]
+WantedBy=sockets.target

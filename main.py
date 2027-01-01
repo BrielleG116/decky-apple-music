@@ -7,6 +7,9 @@ import subprocess
 import base64
 import pwd
 import re
+import shutil
+import socket
+import sys
 from urllib.parse import urlparse
 
 # No developer token is shipped. The player harvests Apple's own web-player
@@ -19,6 +22,25 @@ PLAYER_VERSION = "1.0.1"
 PLAYER_DOWNLOAD_URL = "https://github.com/BrielleG116/decky-apple-music/releases/download/v1.0.0/deckyam-player-1.0.1.tar.gz"
 # sha256 of deckyam-player-1.0.1.tar.gz (integrity check; set "" to skip).
 PLAYER_SHA256 = "005fa978b41d70fac7ff7b015330b9879021d4ee9188e8c143d85bb0221ffe45"
+
+# Optional session-user launcher socket. On NixOS Decky plugin backends run as
+# a separate service account that cannot reach the logged-in user's X display,
+# D-Bus session or PipeWire, so the player is started by a small socket-activated
+# helper running as that user (see nixos/README.md). When nothing is listening
+# the plugin launches the player directly, exactly as on SteamOS.
+BRIDGE_SOCKET = os.environ.get("DECKYAM_LAUNCH_SOCKET", "/tmp/deckyam-launch.sock")
+
+# Paths searched when building the child-process PATH, in order. The head is the
+# original SteamOS list; the NixOS entries are appended and simply don't exist on
+# SteamOS, so the resulting PATH there is unchanged.
+_PATH_CANDIDATES = (
+    "/usr/local/sbin", "/usr/local/bin", "/usr/bin", "/bin",
+    "/run/wrappers/bin",
+    "/run/current-system/sw/bin",
+    "/etc/profiles/per-user/{user}/bin",
+    "{home}/.nix-profile/bin",
+    "/nix/var/nix/profiles/default/bin",
+)
 
 # MPRIS DBUS constants
 MP_PATH = "/org/mpris/MediaPlayer2"
@@ -39,12 +61,12 @@ class ChromeController:
 
     def __init__(self):
         self.chrome_mpris_name = None
-        self.env = self._get_dbus_env()
         self.port = 9224
         # Bundled player daemon location (shipped in the plugin's runtime data dir).
         self.player_dir = self._resolve_player_dir()
         self.player_bin = os.path.join(self.player_dir, "player", "deckyam-player")
         self.player_config = os.path.join(self.player_dir, "player-config.json")
+        self.env = self._get_dbus_env()
         # The player serves its MusicKit page here; used to find the CDP target.
         self.page_host = "127.0.0.1:9225"
         self._launch_lock = None
@@ -75,8 +97,8 @@ class ChromeController:
         runtime = f"/run/user/{os.getuid()}"
         if not os.path.isdir(runtime):
             runtime = "/run/user/1000"
-        return {
-            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/bin:/bin",
+        env = {
+            "PATH": self._build_path(user, home),
             "HOME": home,
             "USER": user,
             "LOGNAME": user,
@@ -85,6 +107,35 @@ class ChromeController:
             "DISPLAY": self._detect_display(),
             "XAUTHORITY": f"{home}/.Xauthority",
         }
+        # NixOS only: the player payload is patched against a private library set
+        # plus the system GPU drivers (see nixos/README.md). Absent elsewhere.
+        libdir = os.path.join(getattr(self, "player_dir", "") or "", "player", "liball")
+        if libdir and os.path.isdir(libdir):
+            env["LD_LIBRARY_PATH"] = f"{libdir}:/run/opengl-driver/lib"
+        return env
+
+    @staticmethod
+    def _build_path(user, home):
+        """Original SteamOS PATH plus any NixOS entries that exist on this host."""
+        seen, parts = set(), []
+        for candidate in _PATH_CANDIDATES:
+            path = candidate.format(user=user, home=home)
+            if path in seen or not os.path.isdir(path):
+                continue
+            seen.add(path)
+            parts.append(path)
+        return ":".join(parts) or "/usr/local/sbin:/usr/local/bin:/usr/bin:/bin"
+
+    @staticmethod
+    def _setsid_path():
+        """Resolve setsid for hosts without /usr/bin/setsid (e.g. NixOS)."""
+        found = shutil.which("setsid")
+        if found:
+            return found
+        for candidate in ("/run/current-system/sw/bin/setsid", "/usr/bin/setsid"):
+            if os.path.exists(candidate):
+                return candidate
+        return "setsid"
 
     @staticmethod
     def _detect_display():
@@ -195,8 +246,61 @@ class ChromeController:
                 os.chmod(self.player_config, 0o600)
             except Exception:
                 pass
+            return cfg
         except Exception as e:
             decky.logger.error(f"[DeckyAM] Failed to write player config: {e}")
+        return None
+
+    @staticmethod
+    def _bridge_request(payload, timeout=35):
+        """Send one request to the session-user helper; None if unavailable."""
+        if not os.path.exists(BRIDGE_SOCKET):
+            return None
+        try:
+            request = (json.dumps(payload) + "\n").encode()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(timeout)
+                sock.connect(BRIDGE_SOCKET)
+                sock.sendall(request)
+                data = b""
+                while not data.endswith(b"\n"):
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+            return json.loads(data.decode() or "{}")
+        except Exception as e:
+            decky.logger.warning(f"[DeckyAM] Launch bridge unavailable ({e})")
+            return None
+
+    def _bridge_launch(self, cfg, extra_flags=""):
+        """Ask the session-user helper to start the player.
+
+        Returns True when the helper accepted the request. On hosts without the
+        helper (SteamOS) this is a no-op and the caller launches directly.
+        """
+        reply = self._bridge_request({
+            "config": cfg,
+            "flags": extra_flags,
+            "display": self.env.get("DISPLAY", ":0"),
+        })
+        if not reply:
+            return False
+        if reply.get("ok"):
+            decky.logger.info("[DeckyAM] Player launch handed to session-user bridge")
+            return True
+        decky.logger.warning(f"[DeckyAM] Bridge refused launch: {reply.get('error')}")
+        return False
+
+    def _bridge_ducker(self, payload):
+        """Start/stop the auto-ducker as the session user, when a helper exists."""
+        reply = self._bridge_request(payload)
+        if not reply:
+            return False
+        if reply.get("ok"):
+            return True
+        decky.logger.warning(f"[DeckyAM] Bridge ducker request failed: {reply.get('error')}")
+        return False
 
     def _build_launch_cmd(self, extra_flags=""):
         """Build the detached launch command for the player daemon.
@@ -215,9 +319,9 @@ class ChromeController:
         # no-tty context and silently spawn nothing. setsid detaches the player
         # so it outlives this call.
         log_path = os.path.join(self.player_dir, "player-stdout.log")
-        # Absolute setsid path so the launch doesn't depend on PATH resolution.
+        # Resolve setsid rather than assuming /usr/bin (absent on NixOS).
         return (
-            f'/usr/bin/setsid "{self.player_bin}" --config="{self.player_config}" '
+            f'{self._setsid_path()} "{self.player_bin}" --config="{self.player_config}" '
             f'--no-sandbox --no-zygote {extra_flags} '
             f'</dev/null >"{log_path}" 2>&1'
         )
@@ -282,18 +386,19 @@ class ChromeController:
                            env=self.env, timeout=5)
         except Exception:
             pass
-        self._write_player_config()
+        cfg = self._write_player_config()
 
         cmd = self._build_launch_cmd(extra_flags)
-        try:
-            decky.logger.info(f"[DeckyAM] Executing: {cmd}")
-            subprocess.Popen(
-                cmd, shell=True, start_new_session=True, env=self.env,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-        except Exception as e:
-            decky.logger.error(f"[DeckyAM] Failed to execute launch command: {e}")
-            return None
+        if not (cfg and self._bridge_launch(cfg, extra_flags)):
+            try:
+                decky.logger.info(f"[DeckyAM] Executing: {cmd}")
+                subprocess.Popen(
+                    cmd, shell=True, start_new_session=True, env=self.env,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            except Exception as e:
+                decky.logger.error(f"[DeckyAM] Failed to execute launch command: {e}")
+                return None
 
         # Poll for the CDP page (the player also needs a moment to load MusicKit).
         decky.logger.info(f"[DeckyAM] Starting polling loop for port {self.port}...")
@@ -1134,6 +1239,14 @@ class Plugin:
         if not os.path.exists(self.ducker_script):
             decky.logger.error(f"[DeckyAM] ducker script missing: {self.ducker_script}")
             return
+        if self.chrome._bridge_ducker({
+            "action": "ducker",
+            "script": self.ducker_script,
+            "config_path": self.duck_config,
+            "display": self.chrome.env.get("DISPLAY", ":0"),
+        }):
+            decky.logger.info("[DeckyAM] ducker started via session-user bridge")
+            return
         try:
             # Kill any stray instance, then launch detached with the audio env.
             subprocess.run("pkill -9 -f apple-music-plugin/ducker.py", shell=True,
@@ -1141,7 +1254,7 @@ class Plugin:
         except Exception:
             pass
         try:
-            cmd = f'/usr/bin/setsid /usr/bin/python3 "{self.ducker_script}" "{self.duck_config}"'
+            cmd = f'{self.chrome._setsid_path()} {sys.executable} "{self.ducker_script}" "{self.duck_config}"'
             self.ducker_proc = subprocess.Popen(
                 cmd, shell=True, start_new_session=True, env=self.chrome.env,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -1151,6 +1264,7 @@ class Plugin:
             decky.logger.error(f"[DeckyAM] ducker start failed: {e}")
 
     def _stop_ducker(self):
+        self.chrome._bridge_ducker({"action": "stop-ducker"})
         try:
             subprocess.run("pkill -9 -f apple-music-plugin/ducker.py", shell=True,
                            env=self.chrome.env, timeout=5)
